@@ -1,0 +1,71 @@
+# 哔哔啵啵：把「朗读」的声音换成 bibibobo 的小人说话声（https://github.com/hakihakii/bibibobo）。
+# 这个包接进总线的 tts.engine；装上以后在「朗读」的设置里把「引擎」选成哔哔啵啵即可。
+# 声音实时合成，不联网、不带模型，只用到 Python 3 的标准库。
+
+[package]
+version = "0.1.0"
+# 总线上的 tts.engine、朗读的引擎下拉要从这个版本起才有。
+miyu = "2026.11.0-rc.2.4"
+protocol = [1, 1]
+name = { en = "Bibibobo voice", zh = "哔哔啵啵", ja = "ビビボボ" }
+summary = { en = "Reads replies aloud in the bibibobo cartoon voice; no cloud, no models", zh = "用「哔哔啵啵」的小人说话声把回复念出来，不联网、不用模型", ja = "ビビボボの声で返信を読み上げます。クラウドもモデルも不要" }
+upstream = "https://github.com/hakihakii/bibibobo"
+icon = "volume-2"
+prefix = "bibibobo"
+
+# miyu bibibobo "今天吃白饭？" -o out.wav：不经过 Miyu，直接把一句话存成 wav，方便试听。
+[command]
+name = "bibibobo"
+program = "miyu-bibibobo"
+about = { en = "Save bibibobo speech to a WAV", zh = "把一句话存成哔哔啵啵的语音", ja = "ビビボボの声を WAV に保存" }
+
+[process]
+args = ["serve"]
+# 一直开着：朗读随时问总线要引擎，它得在。widgets：底栏的字幕。
+start = "always"
+capabilities = ["widgets"]
+
+# 底栏一行字幕：正在说哪一句。bibibobo 念的是「哔哔啵啵」，光听听不懂，就靠它。
+[[widget]]
+id = "subtitle"
+place = "status"
+
+# 接进 tts.engine，由「朗读」在引擎下拉里挑选（docs/reference/bus.md）。
+[export]
+plugs = ["tts.engine"]
+methods = ["tts.engine.synthesize", "tts.engine.voices"]
+
+[recommends]
+packages = ["say"]
+
+[settings.voice]
+type = "option"
+choices = [
+    { value = "fish", name = { en = "Da Feiyu (high)", zh = "大肥鱼（高）", ja = "大肥魚（高い）" } },
+    { value = "lumo", name = { en = "Lumo (low)", zh = "路墨（低）", ja = "路墨（低い）" } },
+]
+default = "fish"
+layers = ["system"]
+applies = "now"
+name = { en = "Voice", zh = "声线", ja = "声" }
+description = { en = "Used when 朗读 has no voice of its own. Type the voice id (fish or lumo) in 朗读's voice setting to pick one there.", zh = "「朗读」的音色空着时用它；在「朗读」里填 fish 或 lumo 也可以逐句挑。", ja = "読み上げの声が空のときの声。読み上げ側で fish か lumo を指定することもできます。" }
+
+[settings.subtitle]
+type = "bool"
+default = true
+layers = ["system"]
+applies = "now"
+name = { en = "Subtitles", zh = "字幕", ja = "字幕" }
+description = { en = "Show the sentence being spoken in the bottom bar.", zh = "正在说哪一句，就在底栏显示那一句。", ja = "話している文を下部に表示します。" }
+
+[settings.gap]
+type = "number"
+min = 0
+max = 1
+step = 0.01
+default = 0.22
+slider = true
+layers = ["system"]
+applies = "now"
+name = { en = "Pause between sentences", zh = "句子之间停顿", ja = "文の間の間" }
+description = { en = "In seconds, from 0 to 1.", zh = "秒，0 到 1。", ja = "秒、0 から 1。" }

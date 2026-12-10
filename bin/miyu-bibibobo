@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+# 哔哔啵啵朗读引擎：把 Miyu 的「朗读」换成 bibibobo 的小人说话声。
+#
+# 这个包接进总线的 tts.engine（见核心 docs/reference/bus.md）：朗读（say）在「引擎」里选它以后，
+# 每一句都交给这里合成，返回一段 44.1 kHz 单声道 WAV。声音由 bibibobo 实时合成，不联网、不带素材。
+#
+# 被 Miyu 拉起来时带 serve；在命令行里可以 `miyu bibibobo "今天吃白饭？"` 直接存一个 wav。
+
+import base64
+import os
+import sys
+import threading
+import unicodedata
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from miyu_ext import CoreError, Extension, MethodError  # noqa: E402
+
+import bibibobo  # noqa: E402
+
+VERSION = "0.1.0"
+PREFIX = "bibibobo"
+VOICE_ORDER = ("fish", "lumo")
+
+ext = Extension("bibibobo", VERSION)
+
+VOICE_NAMES = {
+    "fish": {"en": "Da Feiyu (high)", "zh": "大肥鱼（高）", "ja": "大肥魚（高い）"},
+    "lumo": {"en": "Lumo (low)", "zh": "路墨（低）", "ja": "路墨（低い）"},
+}
+
+
+def setting(name, default=None):
+    return ext.config.get(f"{PREFIX}.{name}", default)
+
+
+def voice_name(voice):
+    names = VOICE_NAMES[voice]
+    language = ext.language if ext.language in names else "en"
+    return names[language]
+
+
+def chosen_voice():
+    voice = setting("voice", "fish")
+    return voice if voice in bibibobo.VOICES else "fish"
+
+
+def cell_width(text):
+    """这一串字在终端里占几列（汉字、假名、全角符号占两列）。"""
+    width = 0
+    for character in text:
+        if unicodedata.combining(character):
+            continue
+        width += 2 if unicodedata.east_asian_width(character) in ("W", "F") else 1
+    return width
+
+
+def subtitle_line(text, limit=40):
+    """底栏一行最多 40 列：把话压成一行，超了截断加省略号。"""
+    words = " ".join(text.split())
+    if cell_width(words) <= limit:
+        return words
+    kept = ""
+    for character in words:
+        if cell_width(kept + character) > limit - 1:
+            break
+        kept += character
+    return kept + "…"
+
+
+_subtitle_lock = threading.Lock()
+_subtitle_generation = 0
+
+
+def show_subtitle(text, duration_ms):
+    """在底栏放一句字幕，说完以后擦掉。比这一句更新的一句来了就不擦。"""
+    global _subtitle_generation
+    if not setting("subtitle", True):
+        return
+    line = subtitle_line(text)
+    if not line:
+        return
+    with _subtitle_lock:
+        _subtitle_generation += 1
+        generation = _subtitle_generation
+    why = None
+    for limit in (40, 36, 32, 28):
+        try:
+            ext.call("widget.set", {
+                "widget": "subtitle",
+                "content": [{"type": "text", "text": subtitle_line(text, limit), "tone": "accent"}],
+            })
+            why = None
+            break
+        except CoreError as failure:
+            why = failure
+    if why is not None:
+        print(f"bibibobo: subtitle not shown: {why}", file=sys.stderr, flush=True)
+    timer = threading.Timer(max(0.3, duration_ms / 1000 + 0.2), clear_subtitle, (generation,))
+    timer.daemon = True
+    timer.start()
+
+
+def clear_subtitle(generation):
+    with _subtitle_lock:
+        if generation != _subtitle_generation:
+            return
+    try:
+        ext.call("widget.clear", {"widget": "subtitle"})
+    except CoreError:
+        pass
+
+
+def put_blob(wav, name="bibibobo.wav"):
+    """把 WAV 存成 blob：小的直接 blob.put，大的分块上传（一行最多 1 MiB）。"""
+    if len(wav) <= 250 * 1024:
+        answer = ext.call("blob.put", {
+            "data": base64.b64encode(wav).decode("ascii"),
+            "name": name,
+            "media_type": "audio/wav",
+        })
+        return answer["blob"]
+    opened = ext.call("blob.open", {"name": name, "media_type": "audio/wav", "size": len(wav)})
+    upload = opened["upload"]
+    offset = 0
+    while offset < len(wav):
+        chunk = wav[offset:offset + 512 * 1024]
+        ext.call("blob.write", {
+            "upload": upload,
+            "offset": offset,
+            "data": base64.b64encode(chunk).decode("ascii"),
+        })
+        offset += len(chunk)
+    return ext.call("blob.close", {"upload": upload})["blob"]
+
+
+@ext.method("tts.engine.voices")
+def voices(params, caller):
+    # 配置里选的那一条排在头里：朗读的「默认音色」空着时，它用列表的头一个。
+    ordered = [chosen_voice()] + [voice for voice in VOICE_ORDER if voice != chosen_voice()]
+    return {"voices": [
+        {"id": voice, "name": voice_name(voice), "language": "zh"}
+        for voice in ordered
+    ]}
+
+
+@ext.method("tts.engine.synthesize", timeout_ms=120000)
+def synthesize(params, caller):
+    unknown = set(params) - {"text", "voice", "speed", "format"}
+    if unknown:
+        raise MethodError("bad_params", f"unknown fields: {', '.join(sorted(unknown))}")
+    text = params.get("text")
+    if not isinstance(text, str):
+        raise MethodError("bad_params", "text must be a string.")
+    if not bibibobo.syllables(text):
+        raise MethodError("empty_text", "there is nothing to say in the text.")
+    voice = params.get("voice") or chosen_voice()
+    if voice not in bibibobo.VOICES:
+        voice = chosen_voice()
+    try:
+        speed = float(params.get("speed") or 1.0)
+    except (TypeError, ValueError):
+        speed = 1.0
+    speed = min(2.0, max(0.5, speed))
+    step = bibibobo.VOICES[voice]["step"] / speed
+    gap = float(setting("gap", 0.22) or 0.0) / speed
+    try:
+        samples = bibibobo.synth(text, voice=voice, step=step, gap=gap)
+        wav = bibibobo.to_wav(samples)
+        blob = put_blob(wav)
+    except MethodError:
+        raise
+    except Exception as error:  # noqa: BLE001 - 交回朗读，由它包成 engine_failed
+        raise MethodError("engine_failed", f"{type(error).__name__}: {error}") from None
+    duration_ms = int(len(samples) * 1000 / 44100)
+    show_subtitle(text, duration_ms)
+    return {
+        "audio": blob,
+        "media_type": "audio/wav",
+        "duration_ms": duration_ms,
+    }
+
+
+def cli(argv):
+    """miyu bibibobo [--voice fish|lumo] [--step 秒] [--gap 秒] [-o 文件] <文字>"""
+    text = []
+    out = "bibibobo.wav"
+    voice = chosen_voice()
+    step = None
+    gap = float(setting("gap", 0.22) or 0.0)
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("-o", "--out"):
+            index += 1
+            if index >= len(argv):
+                sys.exit("bibibobo: -o needs a file name.")
+            out = argv[index]
+        elif arg == "--voice":
+            index += 1
+            if index >= len(argv) or argv[index] not in bibibobo.VOICES:
+                sys.exit(f"bibibobo: --voice takes one of {', '.join(VOICE_ORDER)}.")
+            voice = argv[index]
+        elif arg == "--step":
+            index += 1
+            try:
+                step = float(argv[index])
+            except (IndexError, ValueError):
+                sys.exit("bibibobo: --step takes seconds, such as 0.13.")
+        elif arg == "--gap":
+            index += 1
+            try:
+                gap = float(argv[index])
+            except (IndexError, ValueError):
+                sys.exit("bibibobo: --gap takes seconds, such as 0.22.")
+        elif arg in ("-h", "--help"):
+            print(__doc__ or "usage: miyu bibibobo [--voice fish|lumo] [--step 秒] [-o 文件] <文字>")
+            return 0
+        else:
+            text.append(arg)
+        index += 1
+    spoken = " ".join(text).strip()
+    if not spoken and not sys.stdin.isatty():
+        spoken = sys.stdin.read().strip()
+    if not spoken:
+        sys.exit("bibibobo: say something: miyu bibibobo \"今天吃白饭？\"")
+    if not bibibobo.syllables(spoken):
+        sys.exit("bibibobo: there is nothing to say in that text.")
+    samples = bibibobo.synth(spoken, voice=voice, step=step, gap=gap)
+    with open(out, "wb") as file:
+        file.write(bibibobo.to_wav(samples))
+    print(f"{out}: {len(samples) / 44100:.2f} s, voice {voice}")
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["serve"]:
+        ext.run()
+    else:
+        sys.exit(cli(sys.argv[1:]))
